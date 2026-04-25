@@ -26,7 +26,7 @@
           default = pkgs.mkShell {
             packages = with pkgs; [
               zig
-              zls_0_15
+              zls
             ];
           };
         }
