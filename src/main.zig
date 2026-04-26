@@ -1,16 +1,22 @@
 const std = @import("std");
+const Io = std.Io;
 const posix = std.posix;
 const os = std.os.linux;
 const ChildProcess = std.process.Child;
 
 pub const Listener = enum {
-    Status,
-    Metadata,
+    status,
+    metadata,
+
+    pub const Event = struct {
+        listener: Listener,
+        msg: []u8,
+    };
 
     pub fn args(comptime self: Listener) []const []const u8 {
         return &switch (self) {
-            .Status => [_][]const u8{"status"},
-            .Metadata => [_][]const u8{
+            .status => [_][]const u8{"status"},
+            .metadata => [_][]const u8{
                 "--format",
                 "{{ artist }} - {{ title }}",
                 "metadata",
@@ -33,73 +39,64 @@ pub const State = struct {
         try jws.write(value.metadata);
         try jws.endObject();
     }
+
+    pub fn writeJson(self: State, writer: *Io.Writer) !void {
+        try std.json.fmt(self, .{}).format(writer);
+        try writer.writeByte('\n');
+        try writer.flush();
+    }
 };
 
 const base_args = [_][]const u8{ "playerctl", "--player", "spotify", "--follow" };
 
 /// Creates and spawns a process.
-pub fn createProcess(comptime args: []const []const u8, allocator: std.mem.Allocator) !ChildProcess {
-    var process = ChildProcess.init(base_args ++ args, allocator);
-    process.stdout_behavior = .Pipe;
-    process.stderr_behavior = .Ignore;
-    process.stdin_behavior = .Ignore;
-
-    try process.spawn();
-
-    return process;
+pub fn createProcess(io: Io, comptime args: []const []const u8) !ChildProcess {
+    return try std.process.spawn(io, .{ .argv = base_args ++ args, .stdout = .pipe, .stderr = .ignore, .stdin = .ignore });
 }
 
-pub fn listenToProcess(process: ChildProcess, efd: i32) !void {
-    const fd = process.stdout.?.handle;
-    var event = os.epoll_event{ .events = posix.POLL.IN, .data = .{ .fd = fd } };
-    try posix.epoll_ctl(efd, os.EPOLL.CTL_ADD, fd, &event);
+const EventQueue = Io.Queue(Listener.Event);
+
+pub fn listenToProcess(io: Io, listener: Listener, stdout: Io.File, queue: *EventQueue) !void {
+    var buf: [256]u8 = undefined;
+    var reader = stdout.reader(io, &buf);
+    while (try reader.interface.takeDelimiter('\n')) |msg| {
+        try queue.putOne(io, .{ .listener = listener, .msg = msg });
+    }
 }
 
-pub fn main() !void {
-    const stdout = std.fs.File.stdout();
-    var stdout_buffer: [1024]u8 = undefined;
-    var writer = stdout.writer(&stdout_buffer);
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
 
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    const allocator = gpa.allocator();
+    var process_status = createProcess(io, Listener.status.args()) catch |err|
+        return std.debug.print("failed to spawn {s}: {}\n", .{ std.enums.tagName(Listener, Listener.status).?, err });
+    defer process_status.kill(io);
 
-    const efd = try posix.epoll_create1(os.EPOLL.CLOEXEC);
-    defer posix.close(efd);
+    var process_metadata = createProcess(io, Listener.metadata.args()) catch |err|
+        return std.debug.print("failed to spawn {s}: {}\n", .{ std.enums.tagName(Listener, .metadata).?, err });
+    defer process_metadata.kill(io);
 
-    const process_status = createProcess(Listener.Status.args(), allocator) catch |err|
-        return std.debug.print("failed to spawn {s}: {}\n", .{ std.enums.tagName(Listener, Listener.Status).?, err });
-    const handle_status = process_status.stdout.?.handle;
+    var queue_buf: [4]Listener.Event = undefined;
+    var queue: Io.Queue(Listener.Event) = .init(&queue_buf);
 
-    const process_metadata = createProcess(Listener.Metadata.args(), allocator) catch |err|
-        return std.debug.print("failed to spawn {s}: {}\n", .{ std.enums.tagName(Listener, .Metadata).?, err });
-    const handle_metadata = process_metadata.stdout.?.handle;
+    var future_status = try io.concurrent(listenToProcess, .{ io, Listener.status, process_status.stdout.?, &queue });
+    defer _ = future_status.cancel(io) catch {};
+    var future_metadata = try io.concurrent(listenToProcess, .{ io, Listener.metadata, process_metadata.stdout.?, &queue });
+    defer _ = future_metadata.cancel(io) catch {};
 
-    try listenToProcess(process_status, efd);
-    try listenToProcess(process_metadata, efd);
+    var stdout_buffer: [256]u8 = undefined;
+    var stdout_writer = Io.File.stdout().writer(io, &stdout_buffer);
+    const stdout = &stdout_writer.interface;
 
     var state = State{
         .playing = false,
         .metadata = "",
     };
 
-    var ready_list: [8]os.epoll_event = undefined;
-    while (true) {
-        const ready_count = posix.epoll_wait(efd, &ready_list, -1);
-        for (ready_list[0..ready_count]) |ready| {
-            const ready_fd = ready.data.fd;
-            var buf: [256]u8 = undefined;
-            const read = posix.read(ready_fd, &buf) catch 0;
-            const output = std.mem.trimEnd(u8, buf[0..read], "\n");
-
-            if (ready_fd == handle_status) {
-                state.playing = std.mem.eql(u8, "Playing", output);
-            } else if (ready_fd == handle_metadata) {
-                allocator.free(state.metadata);
-                state.metadata = try allocator.dupe(u8, output);
-            }
+    while (queue.getOne(io)) |ev| {
+        switch (ev.listener) {
+            .status => state.playing = std.mem.eql(u8, "Playing", ev.msg),
+            .metadata => state.metadata = ev.msg,
         }
-        try std.json.fmt(state, .{}).format(&writer.interface);
-        try writer.interface.writeByte('\n');
-        try writer.interface.flush();
-    }
+        try state.writeJson(stdout);
+    } else |_| {}
 }
