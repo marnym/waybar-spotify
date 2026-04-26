@@ -13,7 +13,7 @@ pub const Listener = enum {
         msg: []u8,
     };
 
-    pub fn args(comptime self: Listener) []const []const u8 {
+    pub fn args(comptime self: @This()) []const []const u8 {
         return &switch (self) {
             .status => [_][]const u8{"status"},
             .metadata => [_][]const u8{
@@ -31,7 +31,7 @@ pub const State = struct {
     /// contains information of current track in the form of `Artist - Song`
     metadata: []const u8,
 
-    pub fn jsonStringify(value: State, jws: anytype) !void {
+    pub fn jsonStringify(value: @This(), jws: anytype) !void {
         try jws.beginObject();
         try jws.objectField("class");
         try jws.write(if (value.playing) "playing" else "");
@@ -40,7 +40,7 @@ pub const State = struct {
         try jws.endObject();
     }
 
-    pub fn writeJson(self: State, writer: *Io.Writer) !void {
+    pub fn writeJson(self: @This(), writer: *Io.Writer) !void {
         try std.json.fmt(self, .{}).format(writer);
         try writer.writeByte('\n');
         try writer.flush();
@@ -56,11 +56,19 @@ pub fn createProcess(io: Io, comptime args: []const []const u8) !ChildProcess {
 
 const EventQueue = Io.Queue(Listener.Event);
 
-pub fn listenToProcess(io: Io, listener: Listener, stdout: Io.File, queue: *EventQueue) !void {
+/// Wrapper for `std.debug.print` for cleaner iteration when `error{Canceled}` needs to be returned.
+fn takeLineFeed(reader: *Io.Reader) error{Canceled}!?[]u8 {
+    return reader.takeDelimiter('\n') catch |err| {
+        std.debug.print("takeDelimeter failed: {}\n", .{err});
+        return null;
+    };
+}
+
+fn listenToProcess(io: Io, listener: Listener, stdout: Io.File, queue: *EventQueue) error{Canceled}!void {
     var buf: [256]u8 = undefined;
     var reader = stdout.reader(io, &buf);
-    while (try reader.interface.takeDelimiter('\n')) |msg| {
-        try queue.putOne(io, .{ .listener = listener, .msg = msg });
+    while (try takeLineFeed(&reader.interface)) |msg| {
+        queue.putOne(io, .{ .listener = listener, .msg = msg }) catch return;
     }
 }
 
@@ -78,10 +86,11 @@ pub fn main(init: std.process.Init) !void {
     var queue_buf: [4]Listener.Event = undefined;
     var queue: Io.Queue(Listener.Event) = .init(&queue_buf);
 
-    var future_status = try io.concurrent(listenToProcess, .{ io, Listener.status, process_status.stdout.?, &queue });
-    defer _ = future_status.cancel(io) catch {};
-    var future_metadata = try io.concurrent(listenToProcess, .{ io, Listener.metadata, process_metadata.stdout.?, &queue });
-    defer _ = future_metadata.cancel(io) catch {};
+    var group: Io.Group = .init;
+    defer group.cancel(io);
+
+    try group.concurrent(io, listenToProcess, .{ io, Listener.status, process_status.stdout.?, &queue });
+    try group.concurrent(io, listenToProcess, .{ io, Listener.metadata, process_metadata.stdout.?, &queue });
 
     var stdout_buffer: [256]u8 = undefined;
     var stdout_writer = Io.File.stdout().writer(io, &stdout_buffer);
